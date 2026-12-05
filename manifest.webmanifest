@@ -1,0 +1,19 @@
+{
+  "name": "Beat Hop",
+  "short_name": "Beat Hop",
+  "description": "Musiqa ritmiga sakra! Oflayn ritm-sakrash o'yini.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0716",
+  "theme_color": "#0b0716",
+  "lang": "uz",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

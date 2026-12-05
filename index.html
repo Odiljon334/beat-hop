@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0716">
+  <meta name="description" content="Beat Hop — o'z musiqangiz yoki demo treklar ritmiga sakrang!">
+  <title>Beat Hop</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main id="app">
+    <section id="screen-home" class="screen active" aria-label="Bosh sahifa">
+      <div class="home-shell">
+        <header class="brand-header">
+          <img src="./icon.svg" alt="Beat Hop belgisi" class="brand-icon" width="60" height="60">
+          <div>
+            <h1 class="brand-title">Beat Hop</h1>
+            <p class="brand-sub">Musiqa ritmiga sakra</p>
+          </div>
+        </header>
+
+        <div id="home-error" class="alert-banner hidden" role="alert"></div>
+
+        <section class="card upload-card">
+          <label for="audio-file-input" class="btn btn-primary file-picker-btn">
+            <span class="btn-icon" aria-hidden="true">🎵</span>
+            <span>Musiqa faylini tanlash</span>
+          </label>
+          <input id="audio-file-input" type="file" accept="audio/*,.mp3,.m4a,.ogg,.wav" class="sr-only">
+          <p class="hint-text">MP3, M4A, OGG, WAV · Faqat qurilmangizda ishlaydi</p>
+        </section>
+
+        <section class="card">
+          <h2 class="section-title">Demo treklar</h2>
+          <div id="demo-tracks-list" class="track-list"></div>
+        </section>
+
+        <section class="card">
+          <h2 class="section-title">Oxirgi treklar</h2>
+          <div id="recent-tracks-list" class="track-list"></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="screen-analyzing" class="screen" aria-label="Tahlil">
+      <div class="center-panel">
+        <div class="pulse-orb" aria-hidden="true">🎧</div>
+        <h2 id="analyzing-title" class="panel-title">Ritm tahlil qilinmoqda...</h2>
+        <p id="analyzing-track" class="panel-sub"></p>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="analyzing-bar" class="progress-fill"></div>
+        </div>
+        <p id="analyzing-pct" class="pct-label">0%</p>
+      </div>
+    </section>
+
+    <section id="screen-game" class="screen game-screen" aria-label="O'yin">
+      <canvas id="game-canvas"></canvas>
+      <div class="song-progress-wrap">
+        <div id="song-progress-bar" class="song-progress-fill"></div>
+      </div>
+      <header class="hud">
+        <div class="hud-box">
+          <span class="hud-label">Hisob</span>
+          <span id="hud-score" class="hud-value">0</span>
+        </div>
+        <div class="hud-center">
+          <span id="hud-emoji" class="hud-emoji" aria-hidden="true">😐</span>
+          <div class="hud-combo-row">
+            <span id="hud-combo" class="hud-combo">0</span>
+            <span id="hud-mult" class="hud-mult">1x</span>
+          </div>
+        </div>
+        <button id="btn-pause" type="button" class="btn-icon-only" aria-label="Pauza">⏸</button>
+      </header>
+      <div id="drag-hint" class="drag-hint">Barmoq bilan chap-o'ngga suring</div>
+    </section>
+
+    <div id="overlay-pause" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pause-heading">
+      <div class="modal-card">
+        <h2 id="pause-heading" class="modal-title">Pauza</h2>
+        <div class="modal-actions">
+          <button id="btn-resume" type="button" class="btn btn-primary">Davom ettirish</button>
+          <button id="btn-pause-restart" type="button" class="btn btn-secondary">Qayta boshlash</button>
+          <button id="btn-pause-home" type="button" class="btn btn-ghost">Bosh sahifa</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="overlay-revive" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="revive-heading">
+      <div class="modal-card">
+        <div class="modal-emoji" aria-hidden="true">😵</div>
+        <h2 id="revive-heading" class="modal-title">O'tkazib yubordingiz!</h2>
+        <p id="revive-score-text" class="panel-sub"></p>
+        <div class="modal-actions">
+          <button id="btn-revive" type="button" class="btn btn-primary">Davom etish (1 marta)</button>
+          <button id="btn-skip-revive" type="button" class="btn btn-ghost">Natijani ko'rish</button>
+        </div>
+      </div>
+    </div>
+
+    <section id="screen-results" class="screen" aria-label="Natijalar">
+      <div class="center-panel results-panel">
+        <div id="res-emoji" class="result-emoji" aria-hidden="true">🏆</div>
+        <h2 id="res-heading" class="panel-title">Natija</h2>
+        <p id="res-track" class="panel-sub"></p>
+        <div id="res-new-best" class="new-best-badge hidden">Yangi rekord! 🎉</div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Hisob</span>
+            <span id="res-score" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Rekord</span>
+            <span id="res-best" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Mukammal</span>
+            <span id="res-perfect" class="stat-value">0%</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Eng katta kombo</span>
+            <span id="res-combo" class="stat-value">0</span>
+          </div>
+        </div>
+
+        <div class="modal-actions">
+          <button id="btn-replay" type="button" class="btn btn-primary">Qayta o'ynash</button>
+          <button id="btn-results-home" type="button" class="btn btn-secondary">Bosh sahifa</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
