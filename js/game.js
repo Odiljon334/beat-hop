@@ -70,33 +70,118 @@ export class BeatHopGame {
     this.bindInput();
   }
 
+  resetPointer() {
+    if (this.pointerActive && this.pointerId !== null && this.renderer && this.renderer.canvas) {
+      const canvas = this.renderer.canvas;
+      if (typeof canvas.releasePointerCapture === 'function') {
+        try {
+          if (!canvas.hasPointerCapture || canvas.hasPointerCapture(this.pointerId)) {
+            canvas.releasePointerCapture(this.pointerId);
+          }
+        } catch {
+        }
+      }
+    }
+    this.pointerActive = false;
+    this.pointerId = null;
+  }
+
+  getEventSongTime(e) {
+    let t = this.audio.getSongTime();
+    if (e && typeof e.timeStamp === 'number' && e.timeStamp > 0 && typeof performance !== 'undefined') {
+      const ageSec = (performance.now() - e.timeStamp) / 1000;
+      if (ageSec >= 0 && ageSec < 0.1) {
+        t -= ageSec;
+      }
+    }
+    return t;
+  }
+
+  recordSteerSample(time, x) {
+    const s = this.state;
+    if (!s) return;
+    const history = s.xHistory;
+    const clampedTime = history.length > 0 ? Math.max(history[history.length - 1].time, time) : time;
+    if (history.length > 0 && Math.abs(history[history.length - 1].time - clampedTime) < 1e-6) {
+      history[history.length - 1].x = x;
+    } else {
+      history.push({ time: clampedTime, x });
+    }
+  }
+
+  getInterpolatedXAt(targetTime) {
+    const s = this.state;
+    if (!s || s.xHistory.length === 0) return s ? s.ballX : 0;
+    const history = s.xHistory;
+    if (targetTime <= history[0].time) return history[0].x;
+    const lastIdx = history.length - 1;
+    if (targetTime >= history[lastIdx].time) return history[lastIdx].x;
+    for (let i = 0; i < lastIdx; i++) {
+      const a = history[i];
+      const b = history[i + 1];
+      if (targetTime >= a.time && targetTime <= b.time) {
+        const span = b.time - a.time;
+        if (span <= 1e-6) return b.x;
+        const u = (targetTime - a.time) / span;
+        return a.x + (b.x - a.x) * u;
+      }
+    }
+    return history[lastIdx].x;
+  }
+
+  pruneSteerHistory(upToTime) {
+    const s = this.state;
+    if (!s || s.xHistory.length <= 2) return;
+    while (s.xHistory.length > 2 && s.xHistory[1].time <= upToTime) {
+      s.xHistory.shift();
+    }
+  }
+
   bindInput() {
     const canvas = this.renderer.canvas;
 
     canvas.addEventListener('pointerdown', (e) => {
-      if (!this.active || this.paused) return;
+      if (!this.active || this.paused || this.pointerActive) return;
       this.pointerActive = true;
       this.pointerId = e.pointerId;
       this.lastPointerX = e.clientX;
-      canvas.setPointerCapture(e.pointerId);
+      if (this.state) {
+        this.recordSteerSample(this.getEventSongTime(e), this.state.ballX);
+      }
+      if (typeof canvas.setPointerCapture === 'function') {
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch {
+        }
+      }
     });
 
     canvas.addEventListener('pointermove', (e) => {
       if (!this.active || this.paused || !this.pointerActive || e.pointerId !== this.pointerId) return;
-      const dx = e.clientX - this.lastPointerX;
-      this.lastPointerX = e.clientX;
       const sensitivity = 2.15 / Math.max(240, this.renderer.width * 0.72);
-      this.steerBy(dx * sensitivity);
+      const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null;
+      const events = coalesced && coalesced.length > 0 ? coalesced : [e];
+      for (const ev of events) {
+        const dx = ev.clientX - this.lastPointerX;
+        this.lastPointerX = ev.clientX;
+        this.steerBy(dx * sensitivity);
+        if (this.state) {
+          this.recordSteerSample(this.getEventSongTime(ev), this.state.ballX);
+        }
+      }
     });
 
     const releasePointer = (e) => {
       if (e.pointerId === this.pointerId) {
-        this.pointerActive = false;
-        this.pointerId = null;
+        if (this.active && !this.paused && this.state) {
+          this.recordSteerSample(this.getEventSongTime(e), this.state.ballX);
+        }
+        this.resetPointer();
       }
     };
     canvas.addEventListener('pointerup', releasePointer);
     canvas.addEventListener('pointercancel', releasePointer);
+    canvas.addEventListener('lostpointercapture', releasePointer);
 
     window.addEventListener('keydown', (e) => {
       if (e.code === 'ArrowLeft' || e.code === 'KeyA') this.keys.left = true;
@@ -111,6 +196,15 @@ export class BeatHopGame {
       if (e.code === 'ArrowLeft' || e.code === 'KeyA') this.keys.left = false;
       if (e.code === 'ArrowRight' || e.code === 'KeyD') this.keys.right = false;
     });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && this.active && !this.paused) {
+          this.pause();
+          if (this.callbacks.onPause) this.callbacks.onPause();
+        }
+      });
+    }
   }
 
   steerBy(deltaX) {
@@ -121,12 +215,16 @@ export class BeatHopGame {
   }
 
   startRun(trackData) {
+    this.resetPointer();
     const bpm = trackData.bpm || 120;
     const lanes = buildLanes(bpm);
-    const validOnsets = trackData.onsets.filter((t) => t >= 0.08);
+    const validOnsets = trackData.onsets.filter((t) => Number.isFinite(t) && t >= 0);
     const tiles = generateTiles(validOnsets, lanes);
     const speed = 7.6 + Math.min(3.4, Math.max(0, (bpm - 95) * 0.045));
     const hue = Number.isFinite(trackData.hue) ? trackData.hue : (Math.round(bpm * 3.7) % 360);
+    const firstOnset = validOnsets.length > 0 ? validOnsets[0] : 0.08;
+    const leadIn = 1.2 + Math.max(0, 0.08 - firstOnset);
+    const initialX = tiles.length > 0 ? tiles[0].x : 0;
 
     this.state = {
       trackKey: trackData.key,
@@ -138,13 +236,14 @@ export class BeatHopGame {
       lanes,
       tiles,
       speed,
-      songTime: -1.2,
+      songTime: -leadIn,
       firstVisibleIndex: 0,
       nextTileIndex: 0,
-      prevTileTime: -1.2,
-      ballX: tiles.length > 0 ? tiles[0].x : 0,
+      prevTileTime: -leadIn,
+      ballX: initialX,
       ballY: 0.18,
       ballVx: 0,
+      xHistory: [{ time: -leadIn, x: initialX }],
       score: 0,
       combo: 0,
       maxCombo: 0,
@@ -161,17 +260,25 @@ export class BeatHopGame {
     this.paused = false;
 
     this.audio.onTrackEnd = () => {
-      if (this.active && !this.paused) {
+      if (!this.active || this.paused || !this.state) return;
+      const endTime = Math.max(this.state.duration, this.audio.getSongTime());
+      this.state.songTime = endTime;
+      this.recordSteerSample(endTime, this.state.ballX);
+      if (this.judgeTilesUpTo(endTime) && this.active && !this.paused) {
         this.finishRun(true);
       }
     };
-    this.audio.start(this.state.buffer, 0, 1.2);
+    this.audio.start(this.state.buffer, 0, leadIn);
     this.emitHud();
     this.startLoop();
   }
 
   pause() {
     if (!this.active || this.paused) return;
+    if (this.state) {
+      this.recordSteerSample(this.audio.getSongTime(), this.state.ballX);
+    }
+    this.resetPointer();
     this.paused = true;
     this.audio.pause();
     this.stopLoop();
@@ -181,11 +288,15 @@ export class BeatHopGame {
     if (!this.active || !this.paused) return;
     this.paused = false;
     this.audio.resume();
+    if (this.state) {
+      this.state.xHistory = [{ time: this.audio.getSongTime(), x: this.state.ballX }];
+    }
     this.startLoop();
   }
 
   revive() {
     if (!this.state || this.state.reviveUsed) return;
+    this.resetPointer();
     const s = this.state;
     s.reviveUsed = true;
     const idx = Math.max(0, s.lastMissedIndex);
@@ -201,9 +312,10 @@ export class BeatHopGame {
       s.tiles[i].state = 'pending';
     }
 
-    const resumeAt = missedTile ? Math.max(0, missedTile.time - 0.85) : Math.max(0, s.songTime - 0.85);
+    const resumeAt = missedTile ? missedTile.time - 0.85 : s.songTime - 0.85;
     s.prevTileTime = resumeAt - 0.3;
     s.songTime = resumeAt;
+    s.xHistory = [{ time: resumeAt, x: s.ballX }];
     this.paused = false;
     this.active = true;
     this.audio.start(s.buffer, resumeAt, 0);
@@ -212,6 +324,7 @@ export class BeatHopGame {
   }
 
   abort() {
+    this.resetPointer();
     this.active = false;
     this.paused = false;
     this.audio.onTrackEnd = null;
@@ -243,30 +356,14 @@ export class BeatHopGame {
     }
   }
 
-  update(dt) {
+  judgeTilesUpTo(targetTime) {
     const s = this.state;
-    if (!s) return;
+    if (!s) return true;
 
-    if (this.keys.left && !this.keys.right) {
-      this.steerBy(-1.85 * dt);
-    } else if (this.keys.right && !this.keys.left) {
-      this.steerBy(1.85 * dt);
-    } else if (!this.pointerActive) {
-      s.ballVx *= Math.pow(0.01, dt);
-    }
-
-    s.songTime = this.audio.getSongTime();
-
-    while (
-      s.firstVisibleIndex < s.tiles.length &&
-      (s.tiles[s.firstVisibleIndex].time - s.songTime) * s.speed < -2.2
-    ) {
-      s.firstVisibleIndex++;
-    }
-
-    while (s.nextTileIndex < s.tiles.length && s.songTime >= s.tiles[s.nextTileIndex].time) {
+    while (s.nextTileIndex < s.tiles.length && targetTime >= s.tiles[s.nextTileIndex].time) {
       const tile = s.tiles[s.nextTileIndex];
-      const dist = Math.abs(s.ballX - tile.x);
+      const judgedX = this.getInterpolatedXAt(tile.time);
+      const dist = Math.abs(judgedX - tile.x);
       s.prevTileTime = tile.time;
 
       if (dist <= 0.115) {
@@ -293,12 +390,46 @@ export class BeatHopGame {
         s.missCount++;
         s.lastMissedIndex = s.nextTileIndex;
         s.nextTileIndex++;
-        this.renderer.spawnHitEffects(s.ballX, 'miss', s.hue);
+        this.renderer.spawnHitEffects(judgedX, 'miss', s.hue);
         this.emitHud();
         this.handleMiss();
-        return;
+        return false;
       }
     }
+    return true;
+  }
+
+  update(dt) {
+    const s = this.state;
+    if (!s) return;
+
+    const nowTime = this.audio.getSongTime();
+
+    if (this.keys.left && !this.keys.right) {
+      this.steerBy(-1.85 * dt);
+      this.recordSteerSample(nowTime, s.ballX);
+    } else if (this.keys.right && !this.keys.left) {
+      this.steerBy(1.85 * dt);
+      this.recordSteerSample(nowTime, s.ballX);
+    } else if (!this.pointerActive) {
+      s.ballVx *= Math.pow(0.01, dt);
+      this.recordSteerSample(nowTime, s.ballX);
+    }
+
+    s.songTime = nowTime;
+
+    while (
+      s.firstVisibleIndex < s.tiles.length &&
+      (s.tiles[s.firstVisibleIndex].time - s.songTime) * s.speed < -2.2
+    ) {
+      s.firstVisibleIndex++;
+    }
+
+    if (!this.judgeTilesUpTo(nowTime)) {
+      return;
+    }
+
+    this.pruneSteerHistory(nowTime);
 
     const nextTile = s.tiles[s.nextTileIndex];
     const targetTime = nextTile ? nextTile.time : s.duration;
@@ -307,7 +438,7 @@ export class BeatHopGame {
     const hopHeight = Math.min(1.1, Math.max(0.42, span * 1.1));
     s.ballY = 0.18 + 4 * hopHeight * u * (1 - u);
 
-    if (s.nextTileIndex >= s.tiles.length && s.songTime >= s.duration - 0.05) {
+    if (s.nextTileIndex >= s.tiles.length && s.songTime >= s.duration) {
       this.finishRun(true);
     } else if (this.callbacks.onProgress) {
       const pct = Math.max(0, Math.min(100, (s.songTime / s.duration) * 100));
@@ -316,6 +447,7 @@ export class BeatHopGame {
   }
 
   handleMiss() {
+    this.resetPointer();
     this.paused = true;
     this.audio.pause();
     this.stopLoop();
@@ -331,6 +463,7 @@ export class BeatHopGame {
 
   finishRun(completed) {
     if (!this.state) return;
+    this.resetPointer();
     this.active = false;
     this.paused = false;
     this.audio.onTrackEnd = null;

@@ -4,6 +4,7 @@ import { BeatHopGame } from './game.js';
 import { GameRenderer } from './renderer.js';
 import {
   addRecentTrack,
+  computeContentFingerprint,
   getBestScore,
   getCachedAudioFile,
   getRecentTracks,
@@ -169,8 +170,10 @@ async function loadAndAnalyzeBuffer(buffer, meta) {
     buffer
   };
 
-  addRecentTrack(trackData);
-  renderTrackLists();
+  if (meta.isDemo || meta.cacheSaved) {
+    addRecentTrack(trackData);
+    renderTrackLists();
+  }
   startGameplay(trackData);
 }
 
@@ -186,6 +189,7 @@ async function handleDemoPlay(demo) {
     await loadAndAnalyzeBuffer(buffer, {
       name: demo.name,
       size: Math.round(demo.duration * 1000),
+      fingerprint: demo.id,
       isDemo: true,
       demoId: demo.id,
       hue: demo.hue
@@ -206,20 +210,26 @@ async function handleFileSelect(file) {
 
   try {
     const rawBuffer = await file.arrayBuffer();
+    const fingerprint = computeContentFingerprint(rawBuffer);
     const audioBuffer = await audio.decodeArrayBuffer(rawBuffer);
     const key = makeTrackKey({
       name: file.name,
       size: file.size,
-      duration: audioBuffer.duration
+      duration: audioBuffer.duration,
+      fingerprint
     });
-    await saveCachedAudioFile(key, rawBuffer, {
+    const cacheSaved = await saveCachedAudioFile(key, rawBuffer, {
       name: file.name,
       size: file.size,
-      duration: audioBuffer.duration
+      duration: audioBuffer.duration,
+      fingerprint
     });
     await loadAndAnalyzeBuffer(audioBuffer, {
+      key,
       name: file.name,
       size: file.size,
+      fingerprint,
+      cacheSaved,
       isDemo: false
     });
   } catch {
@@ -247,10 +257,14 @@ async function handleRecentPlay(entry) {
   setAnalyzeProgress(5);
   showScreen('analyzing');
   try {
+    const fingerprint = cachedFile.fingerprint || computeContentFingerprint(cachedFile.buffer);
     const audioBuffer = await audio.decodeArrayBuffer(cachedFile.buffer);
     await loadAndAnalyzeBuffer(audioBuffer, {
+      key: entry.key,
       name: entry.name,
       size: entry.size,
+      fingerprint,
+      cacheSaved: true,
       hue: entry.hue,
       isDemo: false
     });
@@ -266,7 +280,8 @@ function renderTrackLists() {
     const key = makeTrackKey({
       name: demo.name,
       size: Math.round(demo.duration * 1000),
-      duration: demo.duration
+      duration: demo.duration,
+      fingerprint: demo.id
     });
     const best = getBestScore(key);
     const btn = document.createElement('button');

@@ -1,9 +1,9 @@
-import { detectBeats, mixdownToMono } from './beat-core.js';
+import { detectBeatsAsync, mixdownToMonoAsync } from './beat-core.js';
 import { getCachedAnalysis, makeTrackKey, saveCachedAnalysis } from './storage.js';
 
 let jobSeq = 0;
 
-function runInWorker(samples, sampleRate, onProgress) {
+function runInWorker(channels, transfer, sampleRate, onProgress) {
   return new Promise((resolve, reject) => {
     let worker;
     try {
@@ -39,15 +39,16 @@ function runInWorker(samples, sampleRate, onProgress) {
       reject(err);
     };
 
-    worker.postMessage({ id, samples, sampleRate }, [samples.buffer]);
+    worker.postMessage({ id, channels, sampleRate }, transfer);
   });
 }
 
 export async function analyzeAudioBuffer(audioBuffer, meta, onProgress) {
-  const key = makeTrackKey({
+  const key = meta.key || makeTrackKey({
     name: meta.name,
     size: meta.size || 0,
-    duration: audioBuffer.duration
+    duration: audioBuffer.duration,
+    fingerprint: meta.fingerprint
   });
 
   const cached = await getCachedAnalysis(key);
@@ -62,18 +63,24 @@ export async function analyzeAudioBuffer(audioBuffer, meta, onProgress) {
     };
   }
 
-  const channels = [];
+  const channelCopies = [];
+  const transfer = [];
   for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-    channels.push(audioBuffer.getChannelData(c));
+    const copy = new Float32Array(audioBuffer.getChannelData(c));
+    channelCopies.push(copy);
+    transfer.push(copy.buffer);
   }
-  const mono = mixdownToMono(channels);
 
   let result;
   try {
-    result = await runInWorker(mono, audioBuffer.sampleRate, onProgress);
+    result = await runInWorker(channelCopies, transfer, audioBuffer.sampleRate, onProgress);
   } catch {
-    const fallbackMono = mixdownToMono(channels);
-    result = detectBeats(fallbackMono, audioBuffer.sampleRate, onProgress);
+    const channels = [];
+    for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+      channels.push(audioBuffer.getChannelData(c));
+    }
+    const fallbackMono = await mixdownToMonoAsync(channels);
+    result = await detectBeatsAsync(fallbackMono, audioBuffer.sampleRate, onProgress);
   }
 
   await saveCachedAnalysis(key, result);

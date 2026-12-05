@@ -22,6 +22,10 @@ const BIT_REV = new Uint16Array(FFT_SIZE);
   }
 }
 
+function yieldToUi() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export function mixdownToMono(channels) {
   if (!channels || channels.length === 0) {
     return new Float32Array(0);
@@ -38,6 +42,33 @@ export function mixdownToMono(channels) {
     const ch = channels[c];
     for (let i = 0; i < length; i++) {
       mono[i] += ch[i] * inv;
+    }
+  }
+  return mono;
+}
+
+export async function mixdownToMonoAsync(channels, chunkSize = 262144) {
+  if (!channels || channels.length === 0) {
+    return new Float32Array(0);
+  }
+  const length = channels[0].length;
+  const mono = new Float32Array(length);
+  const count = channels.length;
+  const inv = 1 / count;
+  for (let start = 0; start < length; start += chunkSize) {
+    const end = Math.min(length, start + chunkSize);
+    if (count === 1) {
+      mono.set(channels[0].subarray(start, end), start);
+    } else {
+      for (let c = 0; c < count; c++) {
+        const ch = channels[c];
+        for (let i = start; i < end; i++) {
+          mono[i] += ch[i] * inv;
+        }
+      }
+    }
+    if (end < length) {
+      await yieldToUi();
     }
   }
   return mono;
@@ -81,29 +112,60 @@ export function fftInPlace(re, im) {
   }
 }
 
-function computeMovingMedian(values, radius) {
+function fillSortedWindow(values, start, end, scratch) {
+  const len = end - start + 1;
+  for (let j = 0; j < len; j++) {
+    scratch[j] = values[start + j];
+  }
+  const view = scratch.subarray(0, len);
+  view.sort();
+  return view;
+}
+
+function computeMovingMedianRange(values, radius, from, to, medians, scratch) {
   const n = values.length;
-  const medians = new Float32Array(n);
-  const scratch = new Float32Array(radius * 2 + 1);
-  for (let i = 0; i < n; i++) {
+  for (let i = from; i < to; i++) {
     const start = Math.max(0, i - radius);
     const end = Math.min(n - 1, i + radius);
-    const len = end - start + 1;
-    for (let j = 0; j < len; j++) {
-      scratch[j] = values[start + j];
-    }
-    const view = scratch.subarray(0, len);
-    view.sort();
+    const view = fillSortedWindow(values, start, end, scratch);
+    const len = view.length;
     medians[i] = len % 2 === 1
       ? view[len >> 1]
       : 0.5 * (view[(len >> 1) - 1] + view[len >> 1]);
   }
-  return medians;
 }
 
-function estimateBpmFromFlux(flux, sampleRate) {
+function computeTrimmedLocalMeanRange(values, radius, from, to, out, scratch) {
+  const n = values.length;
+  for (let i = from; i < to; i++) {
+    const start = Math.max(0, i - radius);
+    const end = Math.min(n - 1, i + radius);
+    const view = fillSortedWindow(values, start, end, scratch);
+    const len = view.length;
+    const trim = Math.min(len - 1, Math.max(1, Math.floor(len * 0.04)));
+    const keep = len - trim;
+    let sum = 0;
+    for (let j = 0; j < keep; j++) {
+      sum += view[j];
+    }
+    out[i] = sum / keep;
+  }
+}
+
+function buildNormalizedFlux(flux, medians, localFloor) {
   const n = flux.length;
-  if (n < 16) return 120;
+  const norm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const excess = Math.max(0, flux[i] - medians[i]);
+    const scale = Math.max(localFloor[i], 1e-4);
+    norm[i] = Math.min(12, excess / scale);
+  }
+  return norm;
+}
+
+function prepareBpmData(flux, sampleRate) {
+  const n = flux.length;
+  if (n < 16) return null;
 
   let sum = 0;
   for (let i = 0; i < n; i++) {
@@ -117,17 +179,28 @@ function estimateBpmFromFlux(flux, sampleRate) {
     centered[i] = v;
     energy += v * v;
   }
-  if (energy <= 1e-12) return 120;
+  if (energy <= 1e-12) return null;
 
   const fps = sampleRate / HOP_SIZE;
-  const minBpm = 60;
-  const maxBpm = 200;
-  const minLag = Math.max(2, Math.floor((fps * 60) / maxBpm));
-  const maxLag = Math.min(n - 2, Math.ceil((fps * 60) / minBpm));
-  if (maxLag <= minLag) return 120;
+  const minLag = Math.max(2, Math.floor((fps * 60) / 200));
+  const maxLag = Math.min(n - 2, Math.ceil((fps * 60) / 60));
+  if (maxLag <= minLag) return null;
 
-  const rawAc = new Float32Array(maxLag + 2);
-  for (let lag = Math.max(1, minLag - 1); lag <= Math.min(n - 2, maxLag + 1); lag++) {
+  return {
+    n,
+    fps,
+    centered,
+    minLag,
+    maxLag,
+    lagStart: Math.max(1, minLag - 1),
+    lagEnd: Math.min(n - 2, maxLag + 1),
+    rawAc: new Float32Array(maxLag + 2)
+  };
+}
+
+function computeAutocorrRange(bpmData, fromLag, toLag) {
+  const { n, centered, rawAc } = bpmData;
+  for (let lag = fromLag; lag <= toLag; lag++) {
     let acc = 0;
     const count = n - lag;
     for (let i = 0; i < count; i++) {
@@ -135,6 +208,11 @@ function estimateBpmFromFlux(flux, sampleRate) {
     }
     rawAc[lag] = acc / count;
   }
+}
+
+function finalizeBpmFromData(bpmData) {
+  if (!bpmData) return 120;
+  const { fps, minLag, maxLag, rawAc } = bpmData;
 
   let bestScore = -Infinity;
   let bestLag = minLag;
@@ -169,16 +247,7 @@ function estimateBpmFromFlux(flux, sampleRate) {
   return Math.round(Math.min(220, Math.max(55, bpm)) * 10) / 10;
 }
 
-export function detectBeats(samples, sampleRate, onProgress) {
-  if (!samples || samples.length < FFT_SIZE || !sampleRate) {
-    if (onProgress) onProgress(100);
-    return { onsets: [], bpm: 120, duration: samples ? samples.length / (sampleRate || 44100) : 0 };
-  }
-
-  const duration = samples.length / sampleRate;
-  const numFrames = Math.floor((samples.length - FFT_SIZE) / HOP_SIZE) + 1;
-  const halfBins = (FFT_SIZE >> 1) + 1;
-
+function buildFluxWeights(sampleRate, halfBins) {
   const weights = new Float32Array(halfBins);
   for (let k = 0; k < halfBins; k++) {
     const freq = (k * sampleRate) / FFT_SIZE;
@@ -190,66 +259,45 @@ export function detectBeats(samples, sampleRate, onProgress) {
       weights[k] = 1.0;
     }
   }
+  return weights;
+}
 
-  const re = new Float32Array(FFT_SIZE);
-  const im = new Float32Array(FFT_SIZE);
-  const prevMag = new Float32Array(halfBins);
-  const flux = new Float32Array(numFrames);
-
-  let lastProgress = -1;
-  for (let f = 0; f < numFrames; f++) {
-    const offset = f * HOP_SIZE;
-    for (let i = 0; i < FFT_SIZE; i++) {
-      re[i] = samples[offset + i] * HANN_WINDOW[i];
-      im[i] = 0;
-    }
-    fftInPlace(re, im);
-
-    let frameFlux = 0;
-    for (let k = 0; k < halfBins; k++) {
-      const mag = Math.hypot(re[k], im[k]);
-      const diff = mag - prevMag[k];
-      if (diff > 0) {
-        frameFlux += diff * weights[k];
-      }
-      prevMag[k] = mag;
-    }
-    flux[f] = f === 0 ? frameFlux * 0.5 : frameFlux;
-
-    if (onProgress) {
-      const pct = Math.floor(((f + 1) / numFrames) * 80);
-      if (pct !== lastProgress) {
-        lastProgress = pct;
-        onProgress(pct);
-      }
-    }
+function computeFluxFrame(samples, offset, re, im, prevMag, weights, halfBins, isFirst) {
+  for (let i = 0; i < FFT_SIZE; i++) {
+    re[i] = samples[offset + i] * HANN_WINDOW[i];
+    im[i] = 0;
   }
+  fftInPlace(re, im);
 
-  let maxFlux = 0;
-  let sumFlux = 0;
-  for (let f = 0; f < numFrames; f++) {
-    if (flux[f] > maxFlux) maxFlux = flux[f];
-    sumFlux += flux[f];
+  let frameFlux = 0;
+  for (let k = 0; k < halfBins; k++) {
+    const mag = Math.hypot(re[k], im[k]);
+    const diff = mag - prevMag[k];
+    if (diff > 0) {
+      frameFlux += diff * weights[k];
+    }
+    prevMag[k] = mag;
   }
+  return isFirst ? frameFlux * 0.5 : frameFlux;
+}
 
-  if (maxFlux <= 1e-9) {
-    if (onProgress) onProgress(100);
-    return { onsets: [], bpm: 120, duration };
+function buildLocalFloor(medians, mads, trimmedMeans) {
+  const n = medians.length;
+  const localFloor = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    localFloor[i] = mads[i] * 0.6 + trimmedMeans[i] * 0.35 + 1e-5;
   }
+  return localFloor;
+}
 
-  const meanFlux = sumFlux / numFrames;
-  const medianRadius = Math.max(4, Math.round((0.45 * sampleRate) / HOP_SIZE));
-  const medians = computeMovingMedian(flux, medianRadius);
-
-  if (onProgress) onProgress(90);
-
+function pickOnsets(flux, medians, localFloor, sampleRate, duration) {
+  const numFrames = flux.length;
   const multiplier = 1.6;
-  const baseOffset = meanFlux * 0.35 + maxFlux * 0.015;
   const onsets = [];
   let lastOnsetTime = -MIN_ONSET_GAP;
 
   for (let f = 0; f < numFrames; f++) {
-    const threshold = medians[f] * multiplier + baseOffset;
+    const threshold = medians[f] * multiplier + localFloor[f];
     const val = flux[f];
     if (val <= threshold) continue;
     const prev = f > 0 ? flux[f - 1] : 0;
@@ -262,9 +310,161 @@ export function detectBeats(samples, sampleRate, onProgress) {
       }
     }
   }
+  return onsets;
+}
 
-  const bpm = estimateBpmFromFlux(flux, sampleRate);
+export function detectBeats(samples, sampleRate, onProgress) {
+  if (!samples || samples.length < FFT_SIZE || !sampleRate) {
+    if (onProgress) onProgress(100);
+    return { onsets: [], bpm: 120, duration: samples ? samples.length / (sampleRate || 44100) : 0 };
+  }
+
+  const duration = samples.length / sampleRate;
+  const numFrames = Math.floor((samples.length - FFT_SIZE) / HOP_SIZE) + 1;
+  const halfBins = (FFT_SIZE >> 1) + 1;
+  const weights = buildFluxWeights(sampleRate, halfBins);
+  const re = new Float32Array(FFT_SIZE);
+  const im = new Float32Array(FFT_SIZE);
+  const prevMag = new Float32Array(halfBins);
+  const flux = new Float32Array(numFrames);
+
+  let lastProgress = -1;
+  let maxFlux = 0;
+  for (let f = 0; f < numFrames; f++) {
+    const v = computeFluxFrame(samples, f * HOP_SIZE, re, im, prevMag, weights, halfBins, f === 0);
+    flux[f] = v;
+    if (v > maxFlux) maxFlux = v;
+
+    if (onProgress) {
+      const pct = Math.floor(((f + 1) / numFrames) * 80);
+      if (pct !== lastProgress) {
+        lastProgress = pct;
+        onProgress(pct);
+      }
+    }
+  }
+
+  if (maxFlux <= 1e-9) {
+    if (onProgress) onProgress(100);
+    return { onsets: [], bpm: 120, duration };
+  }
+
+  const medianRadius = Math.max(4, Math.round((0.45 * sampleRate) / HOP_SIZE));
+  const floorRadius = Math.max(medianRadius, Math.round((1.0 * sampleRate) / HOP_SIZE));
+  const medians = new Float32Array(numFrames);
+  const mads = new Float32Array(numFrames);
+  const trimmedMeans = new Float32Array(numFrames);
+  const medianScratch = new Float32Array(medianRadius * 2 + 1);
+  const floorScratch = new Float32Array(floorRadius * 2 + 1);
+
+  computeMovingMedianRange(flux, medianRadius, 0, numFrames, medians, medianScratch);
+  const absDev = new Float32Array(numFrames);
+  for (let i = 0; i < numFrames; i++) {
+    absDev[i] = Math.abs(flux[i] - medians[i]);
+  }
+  computeMovingMedianRange(absDev, medianRadius, 0, numFrames, mads, medianScratch);
+  computeTrimmedLocalMeanRange(flux, floorRadius, 0, numFrames, trimmedMeans, floorScratch);
+
+  if (onProgress) onProgress(90);
+
+  const localFloor = buildLocalFloor(medians, mads, trimmedMeans);
+  const onsets = pickOnsets(flux, medians, localFloor, sampleRate, duration);
+  const normFlux = buildNormalizedFlux(flux, medians, localFloor);
+  const bpmData = prepareBpmData(normFlux, sampleRate);
+  if (bpmData) {
+    computeAutocorrRange(bpmData, bpmData.lagStart, bpmData.lagEnd);
+  }
+  const bpm = finalizeBpmFromData(bpmData);
+
   if (onProgress) onProgress(100);
+  return { onsets, bpm, duration };
+}
 
+export async function detectBeatsAsync(samples, sampleRate, onProgress) {
+  if (!samples || samples.length < FFT_SIZE || !sampleRate) {
+    if (onProgress) onProgress(100);
+    return { onsets: [], bpm: 120, duration: samples ? samples.length / (sampleRate || 44100) : 0 };
+  }
+
+  const duration = samples.length / sampleRate;
+  const numFrames = Math.floor((samples.length - FFT_SIZE) / HOP_SIZE) + 1;
+  const halfBins = (FFT_SIZE >> 1) + 1;
+  const weights = buildFluxWeights(sampleRate, halfBins);
+  const re = new Float32Array(FFT_SIZE);
+  const im = new Float32Array(FFT_SIZE);
+  const prevMag = new Float32Array(halfBins);
+  const flux = new Float32Array(numFrames);
+
+  const frameChunk = 256;
+  let lastProgress = -1;
+  let maxFlux = 0;
+
+  for (let start = 0; start < numFrames; start += frameChunk) {
+    const end = Math.min(numFrames, start + frameChunk);
+    for (let f = start; f < end; f++) {
+      const v = computeFluxFrame(samples, f * HOP_SIZE, re, im, prevMag, weights, halfBins, f === 0);
+      flux[f] = v;
+      if (v > maxFlux) maxFlux = v;
+    }
+    if (onProgress) {
+      const pct = Math.floor((end / numFrames) * 80);
+      if (pct !== lastProgress) {
+        lastProgress = pct;
+        onProgress(pct);
+      }
+    }
+    if (end < numFrames) {
+      await yieldToUi();
+    }
+  }
+
+  if (maxFlux <= 1e-9) {
+    if (onProgress) onProgress(100);
+    return { onsets: [], bpm: 120, duration };
+  }
+
+  const medianRadius = Math.max(4, Math.round((0.45 * sampleRate) / HOP_SIZE));
+  const floorRadius = Math.max(medianRadius, Math.round((1.0 * sampleRate) / HOP_SIZE));
+  const medians = new Float32Array(numFrames);
+  const mads = new Float32Array(numFrames);
+  const trimmedMeans = new Float32Array(numFrames);
+  const medianScratch = new Float32Array(medianRadius * 2 + 1);
+  const floorScratch = new Float32Array(floorRadius * 2 + 1);
+
+  for (let start = 0; start < numFrames; start += frameChunk) {
+    const end = Math.min(numFrames, start + frameChunk);
+    computeMovingMedianRange(flux, medianRadius, start, end, medians, medianScratch);
+    if (end < numFrames) await yieldToUi();
+  }
+
+  const absDev = new Float32Array(numFrames);
+  for (let i = 0; i < numFrames; i++) {
+    absDev[i] = Math.abs(flux[i] - medians[i]);
+  }
+
+  for (let start = 0; start < numFrames; start += frameChunk) {
+    const end = Math.min(numFrames, start + frameChunk);
+    computeMovingMedianRange(absDev, medianRadius, start, end, mads, medianScratch);
+    computeTrimmedLocalMeanRange(flux, floorRadius, start, end, trimmedMeans, floorScratch);
+    if (end < numFrames) await yieldToUi();
+  }
+
+  if (onProgress) onProgress(90);
+
+  const localFloor = buildLocalFloor(medians, mads, trimmedMeans);
+  const onsets = pickOnsets(flux, medians, localFloor, sampleRate, duration);
+  const normFlux = buildNormalizedFlux(flux, medians, localFloor);
+  const bpmData = prepareBpmData(normFlux, sampleRate);
+  if (bpmData) {
+    const lagChunk = 24;
+    for (let lag = bpmData.lagStart; lag <= bpmData.lagEnd; lag += lagChunk) {
+      const toLag = Math.min(bpmData.lagEnd, lag + lagChunk - 1);
+      computeAutocorrRange(bpmData, lag, toLag);
+      if (toLag < bpmData.lagEnd) await yieldToUi();
+    }
+  }
+  const bpm = finalizeBpmFromData(bpmData);
+
+  if (onProgress) onProgress(100);
   return { onsets, bpm, duration };
 }
